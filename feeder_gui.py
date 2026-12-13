@@ -122,7 +122,7 @@ class GUI(QtWidgets.QDialog):
             self.daq.write_do_array(channels=default_do_channels,values=[True,False,False,True])
         
         self.ftimer.setInterval(self.sb_feedduration.value()*1000)      # msec
-        info(f'Setting particle distribution speed to {self.feed_speed} for {self.sb_runduration.value()} seconds')
+        info(f'Setting particle distribution speed to {self.feed_speed} for {self.sb_feedduration.value()} seconds')
         self.ftimer.start()
 
 

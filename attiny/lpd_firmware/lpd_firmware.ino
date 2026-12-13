@@ -6,6 +6,22 @@
 //   Programmer - SerialUPDI - SLOW: 57600 baud.
 //   milli/micro/timer - disabled
 //
+// Pinout:
+//  PA0 - UPDI        Programming
+//  PA1 - SPI/MOSI    RS485 output, Analog output control
+//  PA2 - SPI/MISO    RS485 output, Analog output control
+//  PA3 - SPI/SCK     RS485 output, Analog output control
+//  PA4 - AIN6        Analog input for laser PD feedback
+//  PA5 - TCB0        PWM output to control TEC                (https://wolles-elektronikkiste.de/en/tinyavr-series-part-2-timer-a-b-ccl-slpctrl#timer_b)
+//  PA6 - DOUT        Digital output for laser on/off control
+//  PA7 - AIN7        Analog input for board temperature
+//  PB0 - TCA0        Counter
+//  PB1 - DOUT        Digital output for Analog/Digital output select: 
+//                                                High: Digital send, Analog disabled
+//                                                Low:  Digital recieve, Analog send
+//  PB2 - DIN         Digital input for interlock
+//  PB3 - DOUT        Digital output for status LED
+//  
 //
 // Carl Hall, carl@LEAero.us
 // 20260722
@@ -17,24 +33,44 @@
 #include <stdint.h>
 
 // Current version, printed to RS485 on power on
-#define HARDWARE_VERSION "Hardware Ver: 0.0.0, 20260712\r\n"
-#define FIRMWARE_VERSION "Firmware Ver: 0.0.0, 20260712\r\n"
+#define HARDWARE_VERSION "Hardware Ver: 0.0.0, 20261119\r\n"
+#define FIRMWARE_VERSION "Firmware Ver: 0.0.0, 20261119\r\n"
 
 // Set baudrate for RS485
 //#define BAUD_RATE 115200
 #define BAUD_RATE 57600
 //#define BAUD_RATE 9600
 
-// Configure output update rate for output (32768 Hz base period)
-#define OUTPUT_RATE RTC_PERIOD_CYC32768_gc  // 1 Hz
+// Configure interrupt timer base clock that controls output update rate and TEC cooling (32768 Hz base period)
+//#define OUTPUT_RATE RTC_PERIOD_CYC32768_gc  // 1 Hz
 //#define OUTPUT_RATE RTC_PERIOD_CYC16384_gc  // 2 Hz
 //#define OUTPUT_RATE RTC_PERIOD_CYC8192_gc   // 4 Hz
 //#define OUTPUT_RATE RTC_PERIOD_CYC4096_gc   // 8 Hz
 //#define OUTPUT_RATE RTC_PERIOD_CYC2048_gc   // 16 Hz
+//#define OUTPUT_RATE RTC_PERIOD_CYC1024_gc   // 32 Hz
+//#define OUTPUT_RATE RTC_PERIOD_CYC512_gc    // 64 Hz
+//#define OUTPUT_RATE RTC_PERIOD_CYC256_gc    // 128 Hz
+//#define OUTPUT_RATE RTC_PERIOD_CYC128_gc    // 256 Hz
+//#define OUTPUT_RATE RTC_PERIOD_CYC64_gc     // 512 Hz
+#define OUTPUT_RATE RTC_PERIOD_CYC32_gc     // 1024 Hz
+
+// Configure software timing divisor for output update rate
+uint16_t output_interval_max = 1024;   // for 1024 Hz PIT, this is output printing at 1 Hz
+volatile uint16_t output_interval_count = 0;
+
+// Configure software timing divisor for TEC PWM
+uint16_t pwm_interval_max = 128;            // for 1024 Hz PIT, this is 8 Hz (125 ms period)
+volatile uint16_t pwm_interval_on = 0;      // interval for pwm on, so value of 12 is pwm on of 12/128 %
+volatile uint16_t pwm_interval_count = 0;
+volatile bool pwm_on = false;
+#define TEC_INTV_ON_NOM 48                  // ducktape
+#define TEC_INTV_ON_MAX 80                  // ducktape
+
 
 // Calibration for Laser diode power vs photodiode sense, in mW laser per mV reading
-//#define LASER_CAL_MW_MV 1.0   // check
-#define LASER_CAL_MW_MV 0.004615   // 6 mW / 1300 mV
+#define LASER_CAL_MW_MV 1.0   // check
+//#define LASER_CAL_MW_MV 0.004615   // 6 mW / 1300 mV
+#define LASER_MV_TARGET 1100.0   // target reading for cooling to aim towards
 
 
 uint16_t debug_value = 65535;
@@ -44,6 +80,8 @@ char board_temp_str[16];
 char interlock_str[16];
 
 volatile uint16_t particle_count = 0;
+
+
 
 // Routines for sending characters through USART
 static void USART_sendChar(char c) {
@@ -58,11 +96,30 @@ static void USART_sendString(const char *str) {
     while (!(USART0.STATUS & USART_DREIF_bm)); //Wait for Data Register Empty Interrupt Flag is set
 }
 
-// Interrupt routine for periodic updating of outputs
+// Interrupt routine for periodic updating of outputs and control of TEC PWM
 ISR(RTC_PIT_vect) {
-  // TODO store and reset the counter, maybe the below function has a parameter of counts?
-  update_outputs();               // Update the outputs
   RTC.PITINTFLAGS = RTC_PI_bm;    // Clear the Periodic Interrupt flag
+  output_interval_count++;
+  pwm_interval_count++;
+
+  // TODO store and reset the counter, maybe the below function has a parameter of counts?
+  
+  // update the outputs
+  if (output_interval_count==output_interval_max){
+    update_outputs();               // Update the outputs
+    output_interval_count = 0;      // reset counter interval scaler
+  }
+  
+  // perform the TEC PWM
+  if (pwm_interval_count<=pwm_interval_on){
+    PORTA.OUTSET = PIN5_bm;     // turn buck power supply on
+  }
+  else{
+    PORTA.OUTCLR = PIN5_bm;     // turn buck power supply off
+  }
+  if (pwm_interval_count>=pwm_interval_max){
+    pwm_interval_count = 0;     // reset counter
+  }
 }
 
 // Interrupt routine for laser interlock
@@ -77,11 +134,9 @@ void setup(){
   // Configure PB3 for Status LED, set to high impedance for now to get both LEDs dimly lit
   PORTB.DIRCLR = PIN3_bm;
 
-  // Configure PB0/PB1 for AO/DO Select
-  PORTB.DIRSET = PIN0_bm;     // set PB0 to OUTPUT
-  PORTB.OUTSET = PIN0_bm;     // disable analog output
+  // Configure PB1 for AO/DO Select
   PORTB.DIRSET = PIN1_bm;     // set PB1 to OUTPUT
-  PORTB.OUTCLR = PIN1_bm;     // disable RS485
+  PORTB.OUTCLR = PIN1_bm;     // LOW enable analog output, HIGH enable RS485
 
   // Configure PA1/PA2/PA3 for USART for SPI/RS485, initialize for RS485 for printing debug info
   _PROTECTED_WRITE(CLKCTRL.MCLKCTRLB, !CLKCTRL_PEN_bm);     // clear Prescalar to run at 20 MHz (needed?)
@@ -106,6 +161,19 @@ void setup(){
   PORTA.DIRSET = PIN6_bm;     // set PA6 to OUTPUT
   PORTA.OUTCLR = PIN6_bm;     // turn laser off
 
+  // Configure PA5 for PWM TEC Control
+  // just use it as a standard output, and use an interrupt timer to pull low/high
+  PORTA.DIRSET = PIN5_bm;     // set PA6 to OUTPUT
+  PORTA.OUTCLR = PIN5_bm;     // turn buck power supply off
+  // this works, but is limited by the speed of the timer. the enable pin on the switchmode supply is slow, so need a switching mosfet to pass current up to TEC
+  //PORTA.DIRSET = PIN5_bm; // PA5 = TCB0 WO for ATtiny1604
+  //TCB0.CCMPL = 0xFF; // 255
+  //TCB0.CCMPH = 0x40; // 64
+  //TCB0.CTRLB |= TCB_CCMPEN_bm | TCB_CNTMODE_PWM8_gc;
+  //TCB0.CTRLA = TCB_CLKSEL_CLKTCA_gc | TCB_ENABLE_bm;
+
+
+
   // Print out to RS485 some debug info
   PORTB.OUTSET = PIN1_bm;     // enable RS485
   _delay_ms(100);
@@ -126,20 +194,20 @@ void setup(){
   PORTB.DIRCLR = PIN2_bm;                 // set PB2 to INPUT (redundant)
   PORTB.PIN2CTRL = PORT_ISC_FALLING_gc;   // Internal Pull-Up disabled / Interrupt on falling edge (interlock broken)
 
-  // Configure PA5 for Counter
-  // TODO  ....
-  PORTA.DIRCLR   = PIN5_bm;                       // PA5 as input 
-  PORTA.PIN5CTRL = PORT_PULLUPEN_bm;              // Pullup enable (we don't need this i think)
-  EVSYS.SYNCCH0 = EVSYS_SYNCCH0_PORTA_PIN5_gc;    // PA5 is syncron. event generator
-  EVSYS.SYNCUSER0 = EVSYS_SYNCUSER0_SYNCCH0_gc;   // TCA0 is syncron. event user
-  TCA0.SINGLE.CTRLD = 0;                          // set single mode
-  TCA0.SINGLE.CTRLA = 0;                          // switch off the timer, set clock divider to DIV1 
-  TCA0.SINGLE.PER = 0xffff;                       // TCA0 counter limit
-  TCA0.SINGLE.CNT = 0;                            // Set TCA0 counter to 0
-  TCA0.SINGLE.EVCTRL = TCA_SINGLE_EVACT_POSEDGE_gc | TCA_SINGLE_CNTEI_bm; // count pos. edge of events (RISING) & enable event count
-  TCA0.SINGLE.CTRLB = TCA_SINGLE_WGMODE_NORMAL_gc;  // normal mode => TOP = PER
-  TCA0.SINGLE.INTFLAGS = TCA_SINGLE_OVF_bm;         // clear the overflow interrupt flag
-  TCA0.SINGLE.CTRLA = TCA_SINGLE_ENABLE_bm;         // turn it on
+  // Configure PB0 for Counter
+  // TODO  this was functional for PA5, but we need to switch to B so A is used for sending a waveform for TEC control
+  //PORTB.DIRCLR   = PIN0_bm;                       // PB0 as input
+  //PORTB.PIN0CTRL = PORT_PULLUPEN_bm;              // Pullup enable (we don't need this i think)
+  //EVSYS.SYNCCH0 = EVSYS_SYNCCH0_PORTB_PIN0_gc;    // PB0 is syncron. event generator
+  //EVSYS.SYNCUSER0 = EVSYS_SYNCUSER0_SYNCCH0_gc;   // TCA0 is syncron. event user
+  //TCA0.SINGLE.CTRLD = 0;                          // set single mode
+  //TCA0.SINGLE.CTRLA = 0;                          // switch off the timer, set clock divider to DIV1 
+  //TCA0.SINGLE.PER = 0xffff;                       // TCA0 counter limit
+  //TCA0.SINGLE.CNT = 0;                            // Set TCA0 counter to 0
+  //TCA0.SINGLE.EVCTRL = TCA_SINGLE_EVACT_POSEDGE_gc | TCA_SINGLE_CNTEI_bm; // count pos. edge of events (RISING) & enable event count
+  //TCA0.SINGLE.CTRLB = TCA_SINGLE_WGMODE_NORMAL_gc;  // normal mode => TOP = PER
+  //TCA0.SINGLE.INTFLAGS = TCA_SINGLE_OVF_bm;         // clear the overflow interrupt flag
+  //TCA0.SINGLE.CTRLA = TCA_SINGLE_ENABLE_bm;         // turn it on
 
   // Setup polling routine to update outputs
   RTC.CLKSEL = RTC_CLKSEL_INT32K_gc;                // set internal clock @ 32768 Hz
@@ -156,15 +224,17 @@ void update_outputs(){
     sprintf(interlock_str, "Running");
     PORTA.OUTSET = PIN6_bm;  // turn laser on
     PORTB.OUTCLR = PIN3_bm;  // red status LED
+    pwm_on = true;           // turn laser cooling on
   }
   else{
     sprintf(interlock_str, "Not Running");
+    pwm_on = false;         // turn off TEC cooling
   }
   
   ///////////////////////////////////////////////////////////////////////////////////
   // Pull current counter value and reset
-  particle_count = TCA0.SINGLE.CNT;
-  TCA0.SINGLE.CNT = 0;
+  //particle_count = TCA0.SINGLE.CNT;
+  //TCA0.SINGLE.CNT = 0;
 
   ///////////////////////////////////////////////////////////////////////////////////
   // Analog/Digital Inputs
@@ -173,9 +243,9 @@ void update_outputs(){
   ADC0.MUXPOS = ADC_MUXPOS_AIN4_gc;                 // use PA4/AI4 as input
   ADC0.COMMAND = ADC_STCONV_bm;                     // Start Conversion
   while((ADC0.INTFLAGS & ADC_RESRDY_bm) == 0){}     // Waiting for the result
-  float laser_power = ADC0.RES * 4340.0 / 1024.0;   // this is mV
-  laser_power *= LASER_CAL_MW_MV;                   // mW
-  dtostrf(laser_power, 6, 2, laser_power_str);      // dtostrf(value, width, precision, output_buffer)
+  float laser_power_mv = ADC0.RES * 4340.0 / 1024.0;   // this is mV
+  float laser_power_mw = laser_power_mv * LASER_CAL_MW_MV;                   // mW
+  dtostrf(laser_power_mw, 6, 2, laser_power_str);      // dtostrf(value, width, precision, output_buffer)
   
   // read value of board temperature
   ADC0.MUXPOS = ADC_MUXPOS_AIN7_gc;               // use PA7/AI7 as input
@@ -187,6 +257,25 @@ void update_outputs(){
   //board_temp = board_temp * 9./5. + 32.;          // this is T in F
   dtostrf(board_temp,  6, 2, board_temp_str);     // dtostrf(value, width, precision, output_buffer)
 
+  ///////////////////////////////////////////////////////////////////////////////////
+  // TEC PWM Output
+  // simple proportional gain for now, manually tuned to have NOM at steady conditions and MAX at maximum cooling condition
+  float delta_mv = LASER_MV_TARGET - laser_power_mv;
+  delta_mv /= 250.0;                            // this is the step in mv to go from nominal to max cooling (0 to 1 is NOM to MAX)
+  delta_mv *= (TEC_INTV_ON_MAX-TEC_INTV_ON_NOM);
+  delta_mv += TEC_INTV_ON_NOM;
+  if (delta_mv<0){
+    delta_mv = 0.;
+  }
+  if (delta_mv>TEC_INTV_ON_MAX){
+    delta_mv = TEC_INTV_ON_MAX;
+  }
+  if (pwm_on==true){
+    pwm_interval_on = (uint16_t)delta_mv;
+  }
+  else{
+    pwm_interval_on = 0;
+  }
 
   ///////////////////////////////////////////////////////////////////////////////////
   // Analog Outputs
@@ -196,7 +285,8 @@ void update_outputs(){
   USART0.BAUD = 128;                            // baudrate is 1/32 of perif clock (this is hardset along with manual delays, so don't change independently)
   
   // Update Analog Output Voltage (VOUTB)
-  PORTB.OUTCLR = PIN0_bm;                       // Configure analog output digitizer to listen
+  PORTB.OUTSET = PIN1_bm;                      // Cycle the pin
+  PORTB.OUTCLR = PIN1_bm;                      // Configure analog output digitizer to listen
   USART_sendChar(0b00100100);                  // Update DAC output immediately
   USART_sendChar((debug_value >> 8) & 0xFF);    // upper 8 bits
   USART_sendChar(debug_value & 0xFF);           // lower 8 bits
@@ -223,9 +313,10 @@ void update_outputs(){
   // Setup for RS485 communication
   USART0.CTRLC = USART_CMODE_ASYNCHRONOUS_gc | USART_PMODE_DISABLED_gc | USART_SBMODE_1BIT_gc | USART_CHSIZE_8BIT_gc;          // Set Frame Format for RS485: 8 data bits, 1 stop bit, no parity
   USART0.BAUD = (uint16_t) (F_CPU * 64 / (16 * (float) BAUD_RATE) + 0.5);  // Configure USART Baud Rate
+  PORTB.OUTCLR = PIN1_bm;                 // Cycle the pin
   PORTB.OUTSET = PIN1_bm;                 // Enable RS485 chip
   
-  sprintf(print_string, "LPD SN01, %u Particles, %s mW, %s C, 25%% Laser Cooling, %s, %u\r\n", particle_count, laser_power_str, board_temp_str, interlock_str, debug_value);
+  sprintf(print_string, "LPD SN01, %u Particles, %s mW, %s C, %u/%u TEC, %s, %u\r\n", particle_count, laser_power_str, board_temp_str, pwm_interval_on, pwm_interval_max, interlock_str, debug_value);
   USART_sendString(print_string);
   _delay_ms(1);                             // without this the \r\n is cut off for some reason
   PORTB.OUTCLR = PIN1_bm;                 // Disable RS485

@@ -41,12 +41,14 @@ logging.basicConfig(format='%(asctime)s %(levelname)s - %(message)s', datefmt='%
 from logging import info, error
 
 default_filepath = r'C:\Users\carla\Documents'
-default_filename_base = r'data_20260427'
+default_filename_base = r'data_20261201'
 default_filename_tail = '_run{run:05d}.csv'
-default_runnumber = 1
+default_runnumber = 10
 default_runduration = 1
-default_feedduration = 10
-default_samplerate = 5          # kHz for PD only
+default_feedduration = 5
+default_samplerate = 2000          # kHz for PD only
+
+plot_decimate_N = 200       # plot every Nth point in GUI
 
 default_ai_channel = 'ai0'
 default_do_channels = ['port0/line0','port0/line1','port0/line2','port0/line3']
@@ -103,11 +105,12 @@ class GUI(QtWidgets.QDialog):
         self.pw_plot1.setLabel("left", "Photodiode Signal (mV)", color="k", size="12pt")
         self.pw_plot1.setLabel("bottom", "Time (sec)",     color="k", size="12pt")
         self.pw_plot1.showGrid(x=True, y=True)
-        self.pw_line1 = self.pw_plot1.plot(self.time, self.data1_eng, pen='b')
+        # plot only some of the data
+        self.pw_line1 = self.pw_plot1.plot(self.time[::plot_decimate_N], self.data1_eng[::plot_decimate_N], pen='b')
         
         # timer to poll DAQ for new measurements
         self.timer = QtCore.QTimer()
-        self.timer.setInterval(50)                                                                                  # msec change this
+        self.timer.setInterval(20)                                                                                  # msec change this
         self.timer.timeout.connect(self.update_gui)
         self.timer.start()
         
@@ -148,7 +151,8 @@ class GUI(QtWidgets.QDialog):
         # convert to engineering units and put in the end of the plotting vector
         self.data1_eng[-self.__hsdisplayupdatesamples::] = volts_to_engineering_units_1(data1_raw)
         
-        self.pw_line1.setData(self.time, self.data1_eng)
+        # plot only some of the data
+        self.pw_line1.setData(self.time[::plot_decimate_N], self.data1_eng[::plot_decimate_N])
         
         
     def selectFilePath(self):
@@ -182,14 +186,12 @@ class GUI(QtWidgets.QDialog):
         else:
             np.savetxt(filename,
                        np.vstack((self.time,self.data1_eng)).T,
-                       fmt='%10.4f',
+                       fmt='%10.4E',
                        delimiter=',',
                        header=(f'{datetime.now().strftime("%Y%m%d %H:%M:%S")}\n'
                                f'Run {self.sb_runnumber.value()}\n'
                                f'Acquisition Duration: {self.sb_runduration.value()} sec\n'
                                f'Sample Rate: {self.sb_samplerate.value()} kHz\n'
-                               '\n'
-                               f'Particle Feeder Speed: {self.feed_speed}\n'
                                '\n'
                                'Time [s], Photodiode [mV]'),
                        comments='')
@@ -250,7 +252,7 @@ class GUI(QtWidgets.QDialog):
             self.daq.write_do_array(channels=default_do_channels,values=[True,False,False,True])
         
         self.ftimer.setInterval(self.sb_feedduration.value()*1000)      # msec
-        info(f'Setting particle distribution speed to {self.feed_speed} for {self.sb_runduration.value()} seconds')
+        info(f'Setting particle distribution speed to {self.feed_speed} for {self.sb_feedduration.value()} seconds')
         self.ftimer.start()
 
 
